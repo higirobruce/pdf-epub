@@ -1,6 +1,7 @@
 import JSZip from 'jszip'
 import { collapseTrackedItem } from './letter-tracking'
 import { findFigureBand, type LineGeom } from './figure-region'
+import { findRunningHeadPages, type PageTopLine } from './running-head'
 
 interface ConvertOptions {
   title?: string
@@ -212,6 +213,9 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
   // Terminal punctuation — a paragraph ending with one of these is "complete".
   const endsTerminally = (s: string) => /[.?!;:…]$/.test(s.trimEnd())
 
+  const extracted: { pageNum: number; lines: LineInfo[]; figure: { id: string; jpeg: Buffer; above: boolean } | null }[] = []
+  let pageHeightForHeads = 0
+
   for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
     const page = await doc.getPage(pageNum)
     const content = await page.getTextContent()
@@ -258,13 +262,17 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       })
       .filter((l) => l.text.length > 0)
 
-    if (lines.length === 0) continue
+    if (lines.length === 0) {
+      extracted.push({ pageNum, lines, figure: null })
+      continue
+    }
 
     // A map, chart or diagram is not prose: its labels sit in two dimensions
     // and its artwork extracts as stray characters. Replace that region with a
     // rendering of it, and keep whatever real text shares the page.
     const geom: LineGeom[] = lines.map((l) => ({ y: l.y, text: l.text, x0: l.x, x1: l.xEnd }))
     const pageViewport = page.getViewport({ scale: 1 })
+    pageHeightForHeads = pageViewport.height
     const band = findFigureBand(geom, pageViewport.width, pageViewport.height)
     let pageFigure: { id: string; jpeg: Buffer; above: boolean } | null = null
     if (band) {
@@ -276,6 +284,26 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
         lines = kept
       }
     }
+    extracted.push({ pageNum, lines, figure: pageFigure })
+  }
+
+  // A running head can only be recognised by looking across the whole book:
+  // it is the text that recurs in the top margin page after page. Strip it
+  // before assembly, so it stops becoming a heading on every page.
+  const tops: PageTopLine[] = extracted
+    .filter((e) => e.lines.length > 0)
+    .map((e) => {
+      const top = e.lines.reduce((a, b) => (b.y > a.y ? b : a))
+      return { pageNum: e.pageNum, y: top.y, text: top.text }
+    })
+  const runningHeadPages = findRunningHeadPages(tops, pageHeightForHeads)
+  for (const e of extracted) {
+    if (!runningHeadPages.has(e.pageNum) || e.lines.length === 0) continue
+    const topY = Math.max(...e.lines.map((l) => l.y))
+    e.lines = e.lines.filter((l) => l.y !== topY)
+  }
+
+  for (const { pageNum, lines, figure: pageFigure } of extracted) {
     if (lines.length === 0) {
       if (pageFigure) {
         accHtml.push(figureHtml(pageFigure.id, pageNum))
