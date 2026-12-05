@@ -1,6 +1,6 @@
-import { del } from '@vercel/blob'
 import { NextResponse } from 'next/server'
 import { convertPdfToEpub } from '@/lib/pdf-to-epub'
+import { getStorage, StorageReadError } from '@/lib/storage'
 
 export const maxDuration = 60
 
@@ -47,32 +47,40 @@ export async function POST(request: Request) {
     }
   }
 
-  // ── Blob URL upload (large files via Vercel Blob Storage) ──
-  const { blobUrl, fileName, title, author } = (await request.json()) as {
-    blobUrl: string
+  // ── Stored upload (large files: Vercel Blob in production, local disk in dev) ──
+  const { storageRef, fileName, title, author } = (await request.json()) as {
+    storageRef: string
     fileName?: string
     title?: string
     author?: string
   }
 
-  if (!blobUrl) {
-    return NextResponse.json({ error: 'No blob URL provided' }, { status: 400 })
+  if (!storageRef) {
+    return NextResponse.json({ error: 'No storage reference provided' }, { status: 400 })
   }
 
-  const pdfResponse = await fetch(blobUrl)
-  if (!pdfResponse.ok) {
-    return NextResponse.json({ error: 'Failed to retrieve uploaded file' }, { status: 500 })
+  const storage = getStorage()
+  if (!storage) {
+    return NextResponse.json({ error: 'Storage is not configured on this deployment.' }, { status: 503 })
   }
 
-  const pdfBuffer = Buffer.from(await pdfResponse.arrayBuffer())
+  let pdfBuffer: Buffer
+  try {
+    pdfBuffer = await storage.read(storageRef)
+  } catch (error) {
+    if (error instanceof StorageReadError) {
+      return NextResponse.json({ error: 'Failed to retrieve uploaded file' }, { status: 500 })
+    }
+    throw error
+  }
 
   try {
     const epubBuffer = await convertPdfToEpub(pdfBuffer, { title, author })
-    del(blobUrl).catch(() => {})
+    storage.remove(storageRef).catch(() => {})
     const outName = (fileName ?? 'converted').replace(/\.pdf$/i, '') + '.epub'
     return respond(epubBuffer, outName)
   } catch (error) {
-    del(blobUrl).catch(() => {})
+    storage.remove(storageRef).catch(() => {})
     return NextResponse.json(
       { error: 'Conversion failed: ' + (error as Error).message },
       { status: 500 }
