@@ -1,4 +1,6 @@
 import JSZip from 'jszip'
+import { collapseTrackedItem } from './letter-tracking'
+import { findFigureBand, type LineGeom } from './figure-region'
 
 interface ConvertOptions {
   title?: string
@@ -9,6 +11,7 @@ interface Chapter {
   pageNum: number
   title: string // first heading on page, or "Page N" fallback
   html: string
+  figures?: { id: string; jpeg: Buffer }[]
 }
 
 function escapeHtml(text: string): string {
@@ -127,7 +130,59 @@ interface LineInfo {
   text: string
   fontSize: number // max font size seen on this line (from transform[3])
   x: number       // leftmost X on this line
+  xEnd: number    // rightmost X on this line, for width-based figure detection
   fontName: string // PDF font resource name of first item on line
+}
+
+// Figures are rasterised with node-canvas. Dynamic require so a missing binary
+// degrades to text-only output instead of crashing module load, the same way
+// sharp is loaded.
+async function renderFigure(
+  page: import('pdfjs-dist').PDFPageProxy,
+  band: { top: number; bottom: number }
+): Promise<Buffer | null> {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { createCanvas } = require('canvas') as { createCanvas: (w: number, h: number) => { getContext: (t: '2d') => CanvasRenderingContext2D; toBuffer: (m: 'image/png') => Buffer } }
+    const scale = 2
+    const viewport = page.getViewport({ scale })
+    // Canvas dimensions must be integers; a viewport can be fractional, and a
+    // crop computed from the fractional size overruns the rendered bitmap.
+    const canvasWidth = Math.floor(viewport.width)
+    const canvasHeight = Math.floor(viewport.height)
+    const canvas = createCanvas(canvasWidth, canvasHeight)
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = 'white'
+    ctx.fillRect(0, 0, canvasWidth, canvasHeight)
+    await page.render({ canvasContext: ctx as unknown as CanvasRenderingContext2D, viewport }).promise
+
+    // PDF Y grows upward, canvas Y downward. Pad so labels at the edge survive.
+    const pad = 12 * scale
+    const clamp = (v: number) => Math.min(Math.max(Math.round(v), 0), canvasHeight)
+    const yTop = clamp(viewport.convertToViewportPoint(0, band.top)[1] - pad)
+    const yBottom = clamp(viewport.convertToViewportPoint(0, band.bottom)[1] + pad)
+    const height = yBottom - yTop
+    if (height < 40) return null
+
+    // sharp is CJS; depending on how the bundler resolves it, the callable is
+    // either the module itself or its .default.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const sharpMod = require('sharp') as { default?: (input: Buffer) => import('sharp').Sharp }
+    const sharpFn = (sharpMod.default ?? sharpMod) as (input: Buffer) => import('sharp').Sharp
+    return await sharpFn(canvas.toBuffer('image/png'))
+      .extract({ left: 0, top: yTop, width: canvasWidth, height })
+      .jpeg({ quality: 82 })
+      .toBuffer()
+  } catch (error) {
+    // Figures are an enhancement: a missing native binary must degrade to
+    // text-only output, not fail the conversion. Say so rather than vanish.
+    console.warn('Figure rendering unavailable:', (error as Error).message)
+    return null
+  }
+}
+
+function figureHtml(id: string, pageNum: number): string {
+  return `<figure class="page-figure"><img src="../images/${id}.jpg" alt="Figure from page ${pageNum}"/></figure>`
 }
 
 async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]; title: string; author: string }> {
@@ -147,6 +202,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
   let accPageNum = 1
   let accTitle = ''
   let accHtml: string[] = []
+  let pageFigures: { id: string; jpeg: Buffer }[] = []
   // Cross-page sentence joining: track the last body paragraph pushed so we can
   // extend it when the next page continues an incomplete sentence.
   let accLastBodyText = ''
@@ -166,7 +222,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     const lineMap = new Map<number, RawItem[]>()
     for (const item of content.items) {
       if (!('str' in item)) continue
-      const s = cleanStr(item.str)
+      const s = collapseTrackedItem(cleanStr(item.str))
       if (!s) continue
       const y = Math.round(item.transform[5])
       const x = item.transform[4]
@@ -178,7 +234,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     if (lineMap.size === 0) continue
 
     // Build sorted (top→bottom) line list, using X gaps to place word spaces
-    const lines: LineInfo[] = Array.from(lineMap.entries())
+    let lines: LineInfo[] = Array.from(lineMap.entries())
       .sort((a, b) => b[0] - a[0])
       .map(([y, items]) => {
         items.sort((a, b) => a.x - b.x) // left-to-right reading order
@@ -197,11 +253,36 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
           text += gaps[i - 1] > wordThreshold ? ' ' + items[i].str : items[i].str
         }
 
-        return { y, text: collapseLetterSpacing(stripPageNumber(text.trim())), fontSize: maxFontSize, x: items[0].x, fontName: items[0].fontName }
+        const last = items[items.length - 1]
+        return { y, text: collapseLetterSpacing(stripPageNumber(text.trim())), fontSize: maxFontSize, x: items[0].x, xEnd: last.x + last.width, fontName: items[0].fontName }
       })
       .filter((l) => l.text.length > 0)
 
     if (lines.length === 0) continue
+
+    // A map, chart or diagram is not prose: its labels sit in two dimensions
+    // and its artwork extracts as stray characters. Replace that region with a
+    // rendering of it, and keep whatever real text shares the page.
+    const geom: LineGeom[] = lines.map((l) => ({ y: l.y, text: l.text, x0: l.x, x1: l.xEnd }))
+    const pageViewport = page.getViewport({ scale: 1 })
+    const band = findFigureBand(geom, pageViewport.width, pageViewport.height)
+    let pageFigure: { id: string; jpeg: Buffer; above: boolean } | null = null
+    if (band) {
+      const jpeg = await renderFigure(page, band)
+      const kept = lines.filter((l) => l.y > band.top || l.y < band.bottom)
+      if (jpeg && kept.length < lines.length) {
+        const highestKept = kept.length ? Math.max(...kept.map((l) => l.y)) : -Infinity
+        pageFigure = { id: `figure-${String(pageNum).padStart(4, '0')}`, jpeg, above: band.top > highestKept }
+        lines = kept
+      }
+    }
+    if (lines.length === 0) {
+      if (pageFigure) {
+        accHtml.push(figureHtml(pageFigure.id, pageNum))
+        pageFigures.push({ id: pageFigure.id, jpeg: pageFigure.jpeg })
+      }
+      continue
+    }
 
     // Find body font size. Footnote/endnote pages skew a pure character-count
     // calculation toward the footnote size (e.g. 11pt instead of 14pt), making
@@ -309,8 +390,9 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     const pageStartsWithHeading = paragraphs.length > 0 && paragraphs[0].isHeading
 
     if (pageStartsWithHeading && accHtml.length > 0) {
-      chapters.push({ pageNum: accPageNum, title: accTitle || `Page ${accPageNum}`, html: accHtml.join('\n') })
+      chapters.push({ pageNum: accPageNum, title: accTitle || `Page ${accPageNum}`, html: accHtml.join('\n'), figures: pageFigures })
       accHtml = []
+      pageFigures = []
       accTitle = ''
       accPageNum = pageNum
       accLastBodyText = ''
@@ -324,6 +406,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     // First body paragraph of a continuation page is joined to the previous
     // accumulated paragraph when that paragraph ended without terminal punctuation.
     let isFirstBodyOfPage = !pageStartsWithHeading
+    const pageHtmlStart = accHtml.length
     for (const para of paragraphs) {
       const text = para.text.trim()
       if (!text) continue
@@ -370,17 +453,28 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
         isFirstBodyOfPage = false
       }
     }
+
+    // Place the figure relative to the text that shares its page.
+    if (pageFigure) {
+      const block = figureHtml(pageFigure.id, pageNum)
+      if (pageFigure.above) accHtml.splice(pageHtmlStart, 0, block)
+      else accHtml.push(block)
+      pageFigures.push({ id: pageFigure.id, jpeg: pageFigure.jpeg })
+    }
   }
 
   // Flush any remaining accumulated content
   if (accHtml.length > 0) {
-    chapters.push({ pageNum: accPageNum, title: accTitle || `Page ${accPageNum}`, html: accHtml.join('\n') })
+    chapters.push({ pageNum: accPageNum, title: accTitle || `Page ${accPageNum}`, html: accHtml.join('\n'), figures: pageFigures })
   }
 
   return { chapters, title: info['Title'] || '', author: info['Author'] || '' }
 }
 
-function buildEpubXml(id: string, title: string, author: string, chapterIds: string[], hasCover: boolean): string {
+function buildEpubXml(id: string, title: string, author: string, chapterIds: string[], hasCover: boolean, figureIds: string[] = []): string {
+  const figureManifest = figureIds
+    .map((fid) => `\n    <item id="${fid}" href="images/${fid}.jpg" media-type="image/jpeg"/>`)
+    .join('')
   const manifestItems = chapterIds
     .map((cid) => `    <item id="${cid}" href="chapters/${cid}.xhtml" media-type="application/xhtml+xml"/>`)
     .join('\n')
@@ -406,7 +500,7 @@ function buildEpubXml(id: string, title: string, author: string, chapterIds: str
   </metadata>
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
-    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>${coverManifest}
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>${coverManifest}${figureManifest}
 ${manifestItems}
   </manifest>
   <spine toc="ncx">${coverSpine}
@@ -491,6 +585,8 @@ function buildChapterXhtml(pageNum: number, html: string): string {
     blockquote { margin: 0.8em 2.5em; padding: 0; }
     blockquote p { margin: 0.3em 0; }
     blockquote.epigraph { font-style: italic; font-size: 0.95em; }
+    figure.page-figure { margin: 1.2em 0; text-align: center; }
+    figure.page-figure img { max-width: 100%; height: auto; }
   </style>
 </head>
 <body>
@@ -515,6 +611,7 @@ export async function convertPdfToEpub(pdfBuffer: Buffer, options: ConvertOption
   const hasCover = coverImage !== null
 
   const chapterIds = chapters.map((ch) => `page-${String(ch.pageNum).padStart(4, '0')}`)
+  const figures = chapters.flatMap((ch) => ch.figures ?? [])
   const chapterTitles = chapters.map((ch) => ch.title)
 
   const zip = new JSZip()
@@ -533,13 +630,18 @@ export async function convertPdfToEpub(pdfBuffer: Buffer, options: ConvertOption
   )
 
   const epubFolder = zip.folder('EPUB')!
-  epubFolder.file('content.opf', buildEpubXml(bookId, title, author, chapterIds, hasCover))
+  epubFolder.file('content.opf', buildEpubXml(bookId, title, author, chapterIds, hasCover, figures.map((f) => f.id)))
   epubFolder.file('nav.xhtml', buildNav(title, chapterIds, chapterTitles))
   epubFolder.file('toc.ncx', buildNcx(bookId, title, chapterIds, chapterTitles))
 
   if (hasCover && coverImage) {
     epubFolder.file('cover.jpg', coverImage)
     epubFolder.file('cover.xhtml', buildCoverXhtml())
+  }
+
+  if (figures.length > 0) {
+    const imagesFolder = epubFolder.folder('images')!
+    for (const fig of figures) imagesFolder.file(`${fig.id}.jpg`, fig.jpeg)
   }
 
   const chaptersFolder = epubFolder.folder('chapters')!
