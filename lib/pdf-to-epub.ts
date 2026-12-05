@@ -85,6 +85,7 @@ interface LineInfo {
   text: string
   fontSize: number // max font size seen on this line (from transform[3])
   x: number       // leftmost X on this line
+  fontName: string // PDF font resource name of first item on line
 }
 
 async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]; title: string; author: string }> {
@@ -119,7 +120,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
 
     // Group text items into lines by rounded Y, keeping X position + width per item
     // so we can detect word-vs-character gaps (handles letter-spaced fonts correctly)
-    type RawItem = { x: number; width: number; str: string; fontSize: number }
+    type RawItem = { x: number; width: number; str: string; fontSize: number; fontName: string }
     const lineMap = new Map<number, RawItem[]>()
     for (const item of content.items) {
       if (!('str' in item)) continue
@@ -128,8 +129,9 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       const y = Math.round(item.transform[5])
       const x = item.transform[4]
       const fontSize = Math.abs(item.transform[3])
+      const fontName = (item as { fontName?: string }).fontName ?? ''
       if (!lineMap.has(y)) lineMap.set(y, [])
-      lineMap.get(y)!.push({ x, width: item.width, str: s, fontSize })
+      lineMap.get(y)!.push({ x, width: item.width, str: s, fontSize, fontName })
     }
     if (lineMap.size === 0) continue
 
@@ -153,7 +155,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
           text += gaps[i - 1] > wordThreshold ? ' ' + items[i].str : items[i].str
         }
 
-        return { y, text: collapseLetterSpacing(stripPageNumber(text.trim())), fontSize: maxFontSize, x: items[0].x }
+        return { y, text: collapseLetterSpacing(stripPageNumber(text.trim())), fontSize: maxFontSize, x: items[0].x, fontName: items[0].fontName }
       })
       .filter((l) => l.text.length > 0)
 
@@ -195,8 +197,8 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     const paraBreakThreshold = p25 * 1.5
 
     // Merge lines into logical paragraphs; headings always break
-    const paragraphs: { text: string; isHeading: boolean; minX: number }[] = []
-    let current = { text: lines[0].text, isHeading: isHeadingLine(lines[0]), minX: lines[0].x }
+    const paragraphs: { text: string; isHeading: boolean; minX: number; fontName: string }[] = []
+    let current = { text: lines[0].text, isHeading: isHeadingLine(lines[0]), minX: lines[0].x, fontName: lines[0].fontName }
 
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i]
@@ -205,7 +207,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
 
       if (lineIsHeading || current.isHeading || gap > paraBreakThreshold) {
         if (current.text.trim()) paragraphs.push(current)
-        current = { text: line.text, isHeading: lineIsHeading, minX: line.x }
+        current = { text: line.text, isHeading: lineIsHeading, minX: line.x, fontName: line.fontName }
       } else if (current.text.endsWith('-')) {
         // De-hyphenate split words
         current.text = current.text.slice(0, -1) + line.text
@@ -227,7 +229,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       // Normal order: "O" (heading) then "nce upon…" (body)
       if (p.isHeading && p.text.length === 1 && /^[A-Z]$/.test(p.text) &&
           !q.isHeading && /^[a-z]/.test(q.text)) {
-        paragraphs.splice(i, 2, { text: p.text + q.text, isHeading: false, minX: Math.min(p.minX, q.minX) })
+        paragraphs.splice(i, 2, { text: p.text + q.text, isHeading: false, minX: Math.min(p.minX, q.minX), fontName: q.fontName })
         i--
         continue
       }
@@ -235,7 +237,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       // pdfjs places a large drop cap after the lines it sits beside.
       if (q.isHeading && q.text.length === 1 && /^[A-Z]$/.test(q.text) &&
           !p.isHeading && /^[a-z]/.test(p.text)) {
-        paragraphs.splice(i, 2, { text: q.text + p.text, isHeading: false, minX: Math.min(p.minX, q.minX) })
+        paragraphs.splice(i, 2, { text: q.text + p.text, isHeading: false, minX: Math.min(p.minX, q.minX), fontName: p.fontName })
         i--
         continue
       }
@@ -251,6 +253,14 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       .map(p => p.minX)
     const bodyLeftX = bodyParaMinXValues.length > 0 ? Math.min(...bodyParaMinXValues) : 0
     const blockQuoteXThreshold = bodyLeftX + bodyFontSize * 1.0
+
+    // Dominant body font: used to detect epigraphs (a different font = likely italic/styled)
+    const fontCharWeight = new Map<string, number>()
+    for (const p of paragraphs) {
+      if (p.isHeading || p.text.length < 10) continue
+      fontCharWeight.set(p.fontName, (fontCharWeight.get(p.fontName) ?? 0) + p.text.length)
+    }
+    const bodyFontName = [...fontCharWeight.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? ''
 
     // Decide whether this page starts a new chapter.
     // It does when: its first paragraph is a heading AND we already have content.
@@ -292,7 +302,10 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
         accLastWasBlockQuote = false
         isFirstBodyOfPage = false
       } else if (isBlockQuote) {
-        accHtml.push(`<blockquote><p>${safe}</p></blockquote>`)
+        // A blockquote in a different font than the body is an epigraph (italic styled quote)
+        const isEpigraph = bodyFontName !== '' && para.fontName !== bodyFontName
+        const bqClass = isEpigraph ? ' class="epigraph"' : ''
+        accHtml.push(`<blockquote${bqClass}><p>${safe}</p></blockquote>`)
         accLastBodyText = text
         accLastBodyIdx = accHtml.length - 1
         accLastWasBlockQuote = true
@@ -410,6 +423,7 @@ function buildChapterXhtml(pageNum: number, html: string): string {
     p.attribution { text-align: center; font-size: 0.9em; font-variant: small-caps; margin: 1.2em auto 0.3em; }
     blockquote { margin: 0.8em 2.5em; padding: 0; }
     blockquote p { margin: 0.3em 0; }
+    blockquote.epigraph { font-style: italic; font-size: 0.95em; }
   </style>
 </head>
 <body>
