@@ -1,4 +1,5 @@
 import JSZip from 'jszip'
+import sharp from 'sharp'
 
 interface ConvertOptions {
   title?: string
@@ -73,6 +74,45 @@ function stripPageNumber(text: string): string {
   text = text.replace(/^\d{1,3}(?=[a-z])/, '')
   if (/^\d{1,3}$/.test(text.trim())) return ''
   return text
+}
+
+// Extract the largest JPEG image from raw PDF binary — used for cover art.
+// PDFs embed JPEG streams as DCTDecode; we find the magic bytes 0xFF 0xD8 0xFF and
+// the matching EOI marker 0xFF 0xD9 to extract each candidate, returning the largest.
+async function extractCoverImage(pdfBuffer: Buffer): Promise<Buffer | null> {
+  const SOI = Buffer.from([0xff, 0xd8, 0xff])
+  const EOI = Buffer.from([0xff, 0xd9])
+  let largest: Buffer | null = null
+
+  let pos = 0
+  while (pos < pdfBuffer.length - 3) {
+    const start = pdfBuffer.indexOf(SOI, pos)
+    if (start === -1) break
+
+    // Search for the JPEG end marker
+    let end = pdfBuffer.indexOf(EOI, start + 3)
+    if (end === -1) break
+    end += 2 // include the EOI bytes
+
+    const candidate = pdfBuffer.slice(start, end)
+    if (candidate.length > 10 * 1024 && (!largest || candidate.length > largest.length)) {
+      largest = candidate
+    }
+    pos = start + 1
+  }
+
+  if (!largest) return null
+
+  // Resize to max 1200×1800 to keep file size reasonable
+  try {
+    const resized = await sharp(largest)
+      .resize(1200, 1800, { fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 85 })
+      .toBuffer()
+    return resized
+  } catch {
+    return largest
+  }
 }
 
 // Load once per module (cached across warm invocations in serverless)
@@ -338,12 +378,20 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
   return { chapters, title: info['Title'] || '', author: info['Author'] || '' }
 }
 
-function buildEpubXml(id: string, title: string, author: string, chapterIds: string[]): string {
+function buildEpubXml(id: string, title: string, author: string, chapterIds: string[], hasCover: boolean): string {
   const manifestItems = chapterIds
     .map((cid) => `    <item id="${cid}" href="chapters/${cid}.xhtml" media-type="application/xhtml+xml"/>`)
     .join('\n')
 
   const spineItems = chapterIds.map((cid) => `    <itemref idref="${cid}"/>`).join('\n')
+
+  const coverManifest = hasCover
+    ? `\n    <item id="cover-image" href="cover.jpg" media-type="image/jpeg" properties="cover-image"/>
+    <item id="cover-page" href="cover.xhtml" media-type="application/xhtml+xml"/>`
+    : ''
+
+  const coverMeta = hasCover ? '\n    <meta name="cover" content="cover-image"/>' : ''
+  const coverSpine = hasCover ? '\n    <itemref idref="cover-page" linear="yes"/>' : ''
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid" version="3.0">
@@ -352,18 +400,35 @@ function buildEpubXml(id: string, title: string, author: string, chapterIds: str
     <dc:title>${escapeHtml(title)}</dc:title>
     <dc:creator>${escapeHtml(author)}</dc:creator>
     <dc:language>en</dc:language>
-    <meta property="dcterms:modified">${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}</meta>
+    <meta property="dcterms:modified">${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}</meta>${coverMeta}
   </metadata>
   <manifest>
     <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
-    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>${coverManifest}
 ${manifestItems}
   </manifest>
-  <spine toc="ncx">
+  <spine toc="ncx">${coverSpine}
     <itemref idref="nav"/>
 ${spineItems}
   </spine>
 </package>`
+}
+
+function buildCoverXhtml(): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <title>Cover</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; }
+    img { width: 100%; height: 100%; object-fit: contain; display: block; }
+  </style>
+</head>
+<body>
+  <img src="../cover.jpg" alt="Cover"/>
+</body>
+</html>`
 }
 
 function buildNav(title: string, chapterIds: string[], chapterTitles: string[]): string {
@@ -433,7 +498,10 @@ ${html}
 }
 
 export async function convertPdfToEpub(pdfBuffer: Buffer, options: ConvertOptions = {}): Promise<Buffer> {
-  const { chapters, title: pdfTitle, author: pdfAuthor } = await extractChapters(pdfBuffer)
+  const [{ chapters, title: pdfTitle, author: pdfAuthor }, coverImage] = await Promise.all([
+    extractChapters(pdfBuffer),
+    extractCoverImage(pdfBuffer),
+  ])
 
   if (chapters.length === 0) {
     throw new Error('No readable text found in this PDF')
@@ -442,6 +510,7 @@ export async function convertPdfToEpub(pdfBuffer: Buffer, options: ConvertOption
   const title = options.title || pdfTitle || 'Untitled'
   const author = options.author || pdfAuthor || 'Unknown'
   const bookId = `urn:uuid:${Date.now()}-${Math.random().toString(36).slice(2)}`
+  const hasCover = coverImage !== null
 
   const chapterIds = chapters.map((ch) => `page-${String(ch.pageNum).padStart(4, '0')}`)
   const chapterTitles = chapters.map((ch) => ch.title)
@@ -462,9 +531,14 @@ export async function convertPdfToEpub(pdfBuffer: Buffer, options: ConvertOption
   )
 
   const epubFolder = zip.folder('EPUB')!
-  epubFolder.file('content.opf', buildEpubXml(bookId, title, author, chapterIds))
+  epubFolder.file('content.opf', buildEpubXml(bookId, title, author, chapterIds, hasCover))
   epubFolder.file('nav.xhtml', buildNav(title, chapterIds, chapterTitles))
   epubFolder.file('toc.ncx', buildNcx(bookId, title, chapterIds, chapterTitles))
+
+  if (hasCover && coverImage) {
+    epubFolder.file('cover.jpg', coverImage)
+    epubFolder.file('cover.xhtml', buildCoverXhtml())
+  }
 
   const chaptersFolder = epubFolder.folder('chapters')!
   for (let i = 0; i < chapters.length; i++) {
