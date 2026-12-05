@@ -24,7 +24,8 @@ function cleanStr(str: string): string {
   return str
     .replace(/[-]/g, '')              // Unicode PUA (font-specific ornaments/bullets)
     .replace(/[​‌‍﻿]/g, '')   // Zero-width chars (render as □ in some readers)
-    .replace(/�/g, '')                        // Unicode replacement character
+    .replace(/�/g, '')                       // Unicode replacement character
+    .replace(/[─-➿]/g, '')               // Box Drawing, Geometric Shapes, Dingbats (render as □)
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '') // stray control chars
 }
 
@@ -238,8 +239,15 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       if (!text) continue
       const safe = escapeHtml(text)
       if (para.isHeading) {
-        if (!accTitle) accTitle = text
-        accHtml.push(`<h2>${safe}</h2>`)
+        // Attribution headings (reviewer/epigraph attributions) start with "—".
+        // Render as a styled attribution paragraph rather than a chapter heading.
+        const isAttribution = /^[—–‒-]/.test(text)
+        if (isAttribution) {
+          accHtml.push(`<p class="attribution">${safe}</p>`)
+        } else {
+          if (!accTitle) accTitle = text
+          accHtml.push(`<h2>${safe}</h2>`)
+        }
         accLastBodyText = ''
         accLastBodyIdx = -1
         isFirstBodyOfPage = false
@@ -351,6 +359,7 @@ function buildChapterXhtml(pageNum: number, html: string): string {
     body { font-family: serif; line-height: 1.6; margin: 1em 2em; }
     h2 { font-size: 1.2em; font-weight: bold; margin: 1.5em 0 0.5em; }
     p { margin: 0.4em 0; }
+    p.attribution { text-align: center; font-size: 0.9em; font-variant: small-caps; margin: 1.2em auto 0.3em; }
   </style>
 </head>
 <body>
