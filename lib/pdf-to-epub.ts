@@ -27,6 +27,34 @@ function cleanStr(str: string): string {
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '') // stray control chars
 }
 
+// Collapse letter-spaced text: "D I DA C H E" -> "DIDACHE"
+// Works word-by-word: a "word" is a run of 2+ short groups (avg length <= 2.5).
+// Consecutive single-char groups plus a final short group -> one collapsed word.
+// This avoids joining separate words like "THE TWO WAYS" -> "THETWOWAYS".
+function collapseLetterSpacing(text: string): string {
+  // Find runs that look like letter-spaced single words: 2+ groups, avg length <= 2
+  // We process groups separated by spaces, but only collapse a RUN that:
+  //   - consists of 2+ single chars optionally ending with <=3-char group
+  //   - has no group longer than 3 chars except at the very end (<=4)
+  return text.replace(/\b[A-Za-z]{1,4}(?: [A-Za-z]{1,4}){2,}\b/g, (match) => {
+    const parts = match.split(' ')
+    const singles = parts.filter(p => p.length === 1).length
+    const avgLen = parts.reduce((s, p) => s + p.length, 0) / parts.length
+    // Require that most parts are single characters (truly letter-spaced)
+    const singleRatio = singles / parts.length
+    if (avgLen <= 2.0 && singleRatio >= 0.6) return match.replace(/ /g, '')
+    return match
+  })
+}
+
+// Strip page numbers that pdfjs merges onto lines.
+// "7the two ways" -> "the two ways", bare "4" -> ""
+function stripPageNumber(text: string): string {
+  text = text.replace(/^\d{1,3}(?=[a-z])/, '')
+  if (/^\d{1,3}$/.test(text.trim())) return ''
+  return text
+}
+
 // Load once per module (cached across warm invocations in serverless)
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const pdfjsLib = require('pdfjs-dist') as typeof import('pdfjs-dist')
@@ -54,25 +82,45 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     const page = await doc.getPage(pageNum)
     const content = await page.getTextContent()
 
-    // Group text items into lines by rounded Y, tracking max font size per line
-    const lineMap = new Map<number, { parts: string[]; maxFontSize: number }>()
+    // Group text items into lines by rounded Y, keeping X position + width per item
+    // so we can detect word-vs-character gaps (handles letter-spaced fonts correctly)
+    type RawItem = { x: number; width: number; str: string; fontSize: number }
+    const lineMap = new Map<number, RawItem[]>()
     for (const item of content.items) {
       if (!('str' in item)) continue
       const s = cleanStr(item.str)
       if (!s) continue
       const y = Math.round(item.transform[5])
-      const fontSize = Math.abs(item.transform[3]) // vertical scale ≈ font size
-      if (!lineMap.has(y)) lineMap.set(y, { parts: [], maxFontSize: 0 })
-      const entry = lineMap.get(y)!
-      entry.parts.push(s)
-      entry.maxFontSize = Math.max(entry.maxFontSize, fontSize)
+      const x = item.transform[4]
+      const fontSize = Math.abs(item.transform[3])
+      if (!lineMap.has(y)) lineMap.set(y, [])
+      lineMap.get(y)!.push({ x, width: item.width, str: s, fontSize })
     }
     if (lineMap.size === 0) continue
 
-    // Build sorted (top→bottom) line list
+    // Build sorted (top→bottom) line list, using X gaps to place word spaces
     const lines: LineInfo[] = Array.from(lineMap.entries())
       .sort((a, b) => b[0] - a[0])
-      .map(([y, { parts, maxFontSize }]) => ({ y, text: parts.join('').trim(), fontSize: maxFontSize }))
+      .map(([y, items]) => {
+        items.sort((a, b) => a.x - b.x) // left-to-right reading order
+        const maxFontSize = items.reduce((m, i) => Math.max(m, i.fontSize), 0)
+
+        // Compute all inter-item gaps
+        const gaps = items.slice(0, -1).map((it, i) => items[i + 1].x - (it.x + it.width))
+
+        // Word-break threshold: gap larger than the minimum gap plus a fraction of
+        // font size. For normal text minGap≈0 so threshold≈15% of font; for
+        // letter-spaced text minGap>0 so threshold rises to separate word gaps.
+        const minGap = gaps.length ? Math.max(Math.min(...gaps), 0) : 0
+        const wordThreshold = minGap + maxFontSize * 0.15
+
+        let text = items[0].str
+        for (let i = 1; i < items.length; i++) {
+          text += gaps[i - 1] > wordThreshold ? ' ' + items[i].str : items[i].str
+        }
+
+        return { y, text: collapseLetterSpacing(stripPageNumber(text.trim())), fontSize: maxFontSize }
+      })
       .filter((l) => l.text.length > 0)
 
     if (lines.length === 0) continue
