@@ -7,6 +7,7 @@ interface ConvertOptions {
 
 interface Chapter {
   pageNum: number
+  title: string // first heading on page, or "Page N" fallback
   html: string
 }
 
@@ -33,6 +34,12 @@ async function getPdfjs() {
   return pdfjs
 }
 
+interface LineInfo {
+  y: number
+  text: string
+  fontSize: number // max font size seen on this line (from transform[3])
+}
+
 async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]; title: string; author: string }> {
   const pdfjsLib = await getPdfjs()
 
@@ -47,65 +54,96 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     const page = await doc.getPage(pageNum)
     const content = await page.getTextContent()
 
-    // Group text items into lines by rounded Y position (PDF Y is bottom-up)
-    const lineMap = new Map<number, string[]>()
+    // Group text items into lines by rounded Y, tracking max font size per line
+    const lineMap = new Map<number, { parts: string[]; maxFontSize: number }>()
     for (const item of content.items) {
       if (!('str' in item)) continue
       const s = cleanStr(item.str)
       if (!s) continue
       const y = Math.round(item.transform[5])
-      if (!lineMap.has(y)) lineMap.set(y, [])
-      lineMap.get(y)!.push(s)
+      const fontSize = Math.abs(item.transform[3]) // vertical scale ≈ font size
+      if (!lineMap.has(y)) lineMap.set(y, { parts: [], maxFontSize: 0 })
+      const entry = lineMap.get(y)!
+      entry.parts.push(s)
+      entry.maxFontSize = Math.max(entry.maxFontSize, fontSize)
     }
     if (lineMap.size === 0) continue
 
-    // Build sorted (top→bottom) line list with their Y positions
-    const lines = Array.from(lineMap.entries())
-      .sort((a, b) => b[0] - a[0]) // higher Y = higher on page
-      .map(([y, parts]) => ({ y, text: parts.join('').trim() }))
+    // Build sorted (top→bottom) line list
+    const lines: LineInfo[] = Array.from(lineMap.entries())
+      .sort((a, b) => b[0] - a[0])
+      .map(([y, { parts, maxFontSize }]) => ({ y, text: parts.join('').trim(), fontSize: maxFontSize }))
       .filter((l) => l.text.length > 0)
 
     if (lines.length === 0) continue
 
-    // Detect typical line spacing so we can recognise paragraph breaks
-    const gaps = lines.slice(0, -1).map((l, i) => l.y - lines[i + 1].y)
-    const sorted = [...gaps].sort((a, b) => a - b)
-    const medianGap = sorted[Math.floor(sorted.length / 2)] ?? 12
-    const paraBreakThreshold = medianGap * 1.4 // gap > 1.4× median → new paragraph
+    // Find body font size: the size that accounts for the most text characters
+    const sizeWeight = new Map<number, number>()
+    for (const line of lines) {
+      const size = Math.round(line.fontSize)
+      sizeWeight.set(size, (sizeWeight.get(size) ?? 0) + line.text.length)
+    }
+    const bodyFontSize = [...sizeWeight.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 12
+    const headingFontThreshold = bodyFontSize * 1.25
 
-    // Merge PDF lines into logical paragraphs
-    const paragraphs: string[] = []
-    let current = lines[0].text
+    function isHeadingLine(line: LineInfo): boolean {
+      // Significantly larger font than body text
+      if (line.fontSize > headingFontThreshold && line.text.length < 150) return true
+      // All-caps short line (heuristic for PDFs that don't embed font metrics)
+      const t = line.text
+      return t.length < 80 && t === t.toUpperCase() && /[A-Z]/.test(t) && !/^\d+$/.test(t)
+    }
+
+    // Use 25th-percentile gap as the typical line spacing (robust even when many
+    // paragraph breaks inflate the median)
+    const gaps = lines.slice(0, -1).map((l, i) => l.y - lines[i + 1].y)
+    const sortedGaps = [...gaps].sort((a, b) => a - b)
+    const p25 = sortedGaps[Math.max(0, Math.floor(sortedGaps.length * 0.25))] ?? 12
+    const paraBreakThreshold = p25 * 1.5
+
+    // Merge lines into logical paragraphs; headings always break
+    const paragraphs: { text: string; isHeading: boolean }[] = []
+    let current = { text: lines[0].text, isHeading: isHeadingLine(lines[0]) }
 
     for (let i = 1; i < lines.length; i++) {
-      const gap = lines[i - 1].y - lines[i].y
+      const line = lines[i]
+      const gap = lines[i - 1].y - line.y
+      const lineIsHeading = isHeadingLine(line)
 
-      if (gap > paraBreakThreshold) {
-        // Paragraph boundary
-        paragraphs.push(current)
-        current = lines[i].text
-      } else if (current.endsWith('-')) {
-        // De-hyphenate split words (e.g. "his-\ntory" → "history")
-        current = current.slice(0, -1) + lines[i].text
+      if (lineIsHeading || current.isHeading || gap > paraBreakThreshold) {
+        if (current.text.trim()) paragraphs.push(current)
+        current = { text: line.text, isHeading: lineIsHeading }
+      } else if (current.text.endsWith('-')) {
+        // De-hyphenate split words
+        current.text = current.text.slice(0, -1) + line.text
       } else {
-        // Same paragraph — join with a space
-        current += ' ' + lines[i].text
+        current.text += ' ' + line.text
       }
     }
-    paragraphs.push(current)
+    if (current.text.trim()) paragraphs.push(current)
 
-    const htmlParts = paragraphs
-      .map((para) => {
-        const text = para.trim()
-        if (!text) return ''
-        const safe = escapeHtml(text)
-        const isHeading = text.length < 80 && text === text.toUpperCase() && /[A-Z]/.test(text)
-        return isHeading ? `<h2>${safe}</h2>` : `<p>${safe}</p>`
-      })
-      .filter(Boolean)
+    // Build HTML and extract first heading as chapter title
+    let chapterTitle = ''
+    const htmlParts: string[] = []
+
+    for (const para of paragraphs) {
+      const text = para.text.trim()
+      if (!text) continue
+      const safe = escapeHtml(text)
+      if (para.isHeading) {
+        if (!chapterTitle) chapterTitle = text
+        htmlParts.push(`<h2>${safe}</h2>`)
+      } else {
+        htmlParts.push(`<p>${safe}</p>`)
+      }
+    }
 
     if (htmlParts.length > 0) {
-      chapters.push({ pageNum, html: htmlParts.join('\n') })
+      chapters.push({
+        pageNum,
+        title: chapterTitle || `Page ${pageNum}`,
+        html: htmlParts.join('\n'),
+      })
     }
   }
 
@@ -140,9 +178,9 @@ ${spineItems}
 </package>`
 }
 
-function buildNav(title: string, chapterIds: string[]): string {
+function buildNav(title: string, chapterIds: string[], chapterTitles: string[]): string {
   const navItems = chapterIds
-    .map((cid, i) => `      <li><a href="chapters/${cid}.xhtml">Page ${i + 1}</a></li>`)
+    .map((cid, i) => `      <li><a href="chapters/${cid}.xhtml">${escapeHtml(chapterTitles[i] ?? `Page ${i + 1}`)}</a></li>`)
     .join('\n')
 
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -159,11 +197,11 @@ ${navItems}
 </html>`
 }
 
-function buildNcx(id: string, title: string, chapterIds: string[]): string {
+function buildNcx(id: string, title: string, chapterIds: string[], chapterTitles: string[]): string {
   const navPoints = chapterIds
     .map(
       (cid, i) => `  <navPoint id="np-${i + 1}" playOrder="${i + 1}">
-    <navLabel><text>Page ${i + 1}</text></navLabel>
+    <navLabel><text>${escapeHtml(chapterTitles[i] ?? `Page ${i + 1}`)}</text></navLabel>
     <content src="chapters/${cid}.xhtml"/>
   </navPoint>`
     )
@@ -214,6 +252,7 @@ export async function convertPdfToEpub(pdfBuffer: Buffer, options: ConvertOption
   const bookId = `urn:uuid:${Date.now()}-${Math.random().toString(36).slice(2)}`
 
   const chapterIds = chapters.map((ch) => `page-${String(ch.pageNum).padStart(4, '0')}`)
+  const chapterTitles = chapters.map((ch) => ch.title)
 
   const zip = new JSZip()
 
@@ -232,8 +271,8 @@ export async function convertPdfToEpub(pdfBuffer: Buffer, options: ConvertOption
 
   const epubFolder = zip.folder('EPUB')!
   epubFolder.file('content.opf', buildEpubXml(bookId, title, author, chapterIds))
-  epubFolder.file('nav.xhtml', buildNav(title, chapterIds))
-  epubFolder.file('toc.ncx', buildNcx(bookId, title, chapterIds))
+  epubFolder.file('nav.xhtml', buildNav(title, chapterIds, chapterTitles))
+  epubFolder.file('toc.ncx', buildNcx(bookId, title, chapterIds, chapterTitles))
 
   const chaptersFolder = epubFolder.folder('chapters')!
   for (let i = 0; i < chapters.length; i++) {
