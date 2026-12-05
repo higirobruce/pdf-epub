@@ -8,12 +8,32 @@
 // character, and no later heuristic can tell them apart. Collapsing per item,
 // before the join, keeps the boundaries that pdfjs already gave us.
 //
-// An item qualifies only if its whole string is single letters separated by
-// single spaces. Three letters minimum, because a two-letter item is as
-// likely to be an initialism ("J S") as tracking.
-const TRACKED = /^[A-Za-z](?: [A-Za-z]){2,}[A-Za-z]*$/
+// The signature of tracking, applied to one item's own string: a run of very
+// short all-caps pieces, most of them a single letter. pdfjs keeps kerned
+// pairs together, so a piece may be two or three letters and may sit anywhere
+// in the run ("P R O LO G U E", "C H A P TER") — a pattern that only allowed
+// a trailing run missed those.
+//
+// Restricted to all-caps because that is where tracking is actually used, and
+// it keeps ordinary prose ("I am a b c") from ever matching. Three pieces
+// minimum: a two-piece item is as likely to be an initialism ("J S").
+const MAX_PIECE = 3
+const MIN_PIECES = 3
+const MIN_SINGLE_RATIO = 0.6
 
 export function collapseTrackedItem(str: string): string {
-  if (!TRACKED.test(str)) return str
-  return str.replace(/(?<=[A-Za-z]) (?=[A-Za-z])/g, '')
+  // A tracked heading often ends in punctuation ("E X I S T ?"), which is not
+  // part of the word. Set it aside, collapse the word, put it back.
+  const tail = /^(.*?)( [?!:;.,]+)$/.exec(str.trim())
+  if (tail) {
+    const collapsed = collapseTrackedItem(tail[1])
+    return collapsed === tail[1] ? str : collapsed + tail[2]
+  }
+
+  const pieces = str.trim().split(' ')
+  if (pieces.length < MIN_PIECES) return str
+  if (!pieces.every((p) => p.length <= MAX_PIECE && /^[A-Z]+$/.test(p))) return str
+  const singles = pieces.filter((p) => p.length === 1).length
+  if (singles / pieces.length < MIN_SINGLE_RATIO) return str
+  return pieces.join('')
 }

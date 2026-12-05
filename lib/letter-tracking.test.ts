@@ -11,8 +11,13 @@ describe('collapseTrackedItem', () => {
     ['C H A P T E R', 'CHAPTER'],
     ['N O T E S', 'NOTES'],
     ['J E S U S', 'JESUS'],
-    // pdfjs keeps a kerned pair together at the end of a tracked word
+    // pdfjs keeps a kerned run together at the end of a tracked word
     ['M Y S T E RY', 'MYSTERY'],
+    ['C H A P TER', 'CHAPTER'],
+    ['P R O LO G U E', 'PROLOGUE'],
+    // Trailing punctuation rides along with the tracked word
+    ['E X I S T ?', 'EXIST ?'],
+    ['E X IS T ?', 'EXIST ?'],
   ])('collapses tracking in %s', (input, expected) => {
     expect(collapseTrackedItem(input)).toBe(expected)
   })
@@ -26,6 +31,8 @@ describe('collapseTrackedItem', () => {
     ['J S'],
     // Already-broken word fragments are not tracking — no safe repair here.
     ['DID JE SU S EVER EXI ST ?'],
+    // The PDF's own text layer broke this word; there is no tracking to undo.
+    ['CHA PTER'],
   ])('leaves %s untouched', (input) => {
     expect(collapseTrackedItem(input)).toBe(input)
   })
