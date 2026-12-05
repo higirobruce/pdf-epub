@@ -607,7 +607,7 @@ function buildChapterXhtml(pageNum: number, html: string): string {
   <title>Page ${pageNum}</title>
   <style>
     body { font-family: serif; line-height: 1.6; margin: 1em 2em; }
-    h2 { font-size: 1.2em; font-weight: bold; margin: 1.5em 0 0.5em; }
+    h2 { font-size: 1em; font-weight: bold; margin: 1.5em 0 0.5em; }
     p { margin: 0.4em 0; }
     p.attribution { text-align: center; font-size: 0.9em; font-variant: small-caps; margin: 1.2em auto 0.3em; }
     blockquote { margin: 0.8em 2.5em; padding: 0; }
