@@ -22,8 +22,9 @@ function escapeHtml(text: string): string {
 // Remove characters pdfjs can't map to Unicode (shown as □ in e-readers)
 function cleanStr(str: string): string {
   return str
-    .replace(/[-]/g, '') // Private Use Area — unmapped glyphs
-    .replace(/�/g, '')           // Unicode replacement character
+    .replace(/[-]/g, '')              // Unicode PUA (font-specific ornaments/bullets)
+    .replace(/[​‌‍﻿]/g, '')   // Zero-width chars (render as □ in some readers)
+    .replace(/�/g, '')                        // Unicode replacement character
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '') // stray control chars
 }
 
@@ -77,6 +78,12 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
   const info = (meta.info || {}) as Record<string, string>
 
   const chapters: Chapter[] = []
+  // Accumulate pages into logical chapters. A new chapter begins only when
+  // the FIRST paragraph of a page is a heading. All other pages are appended
+  // to the current chapter so a 700-page book doesn't produce 700 TOC entries.
+  let accPageNum = 1
+  let accTitle = ''
+  let accHtml: string[] = []
 
   for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
     const page = await doc.getPage(pageNum)
@@ -170,29 +177,36 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     }
     if (current.text.trim()) paragraphs.push(current)
 
-    // Build HTML and extract first heading as chapter title
-    let chapterTitle = ''
-    const htmlParts: string[] = []
+    // Decide whether this page starts a new chapter.
+    // It does when: its first paragraph is a heading AND we already have content.
+    const pageStartsWithHeading = paragraphs.length > 0 && paragraphs[0].isHeading
 
+    if (pageStartsWithHeading && accHtml.length > 0) {
+      chapters.push({ pageNum: accPageNum, title: accTitle || `Page ${accPageNum}`, html: accHtml.join('\n') })
+      accHtml = []
+      accTitle = ''
+      accPageNum = pageNum
+    } else if (accHtml.length === 0) {
+      accPageNum = pageNum // first page of session
+    }
+
+    // Append this page's content to the accumulator
     for (const para of paragraphs) {
       const text = para.text.trim()
       if (!text) continue
       const safe = escapeHtml(text)
       if (para.isHeading) {
-        if (!chapterTitle) chapterTitle = text
-        htmlParts.push(`<h2>${safe}</h2>`)
+        if (!accTitle) accTitle = text
+        accHtml.push(`<h2>${safe}</h2>`)
       } else {
-        htmlParts.push(`<p>${safe}</p>`)
+        accHtml.push(`<p>${safe}</p>`)
       }
     }
+  }
 
-    if (htmlParts.length > 0) {
-      chapters.push({
-        pageNum,
-        title: chapterTitle || `Page ${pageNum}`,
-        html: htmlParts.join('\n'),
-      })
-    }
+  // Flush any remaining accumulated content
+  if (accHtml.length > 0) {
+    chapters.push({ pageNum: accPageNum, title: accTitle || `Page ${accPageNum}`, html: accHtml.join('\n') })
   }
 
   return { chapters, title: info['Title'] || '', author: info['Author'] || '' }
