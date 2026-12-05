@@ -33,19 +33,26 @@ function cleanStr(str: string): string {
 // Consecutive single-char groups plus a final short group -> one collapsed word.
 // This avoids joining separate words like "THE TWO WAYS" -> "THETWOWAYS".
 function collapseLetterSpacing(text: string): string {
-  // Find runs that look like letter-spaced single words: 2+ groups, avg length <= 2
-  // We process groups separated by spaces, but only collapse a RUN that:
-  //   - consists of 2+ single chars optionally ending with <=3-char group
-  //   - has no group longer than 3 chars except at the very end (<=4)
-  return text.replace(/\b[A-Za-z]{1,4}(?: [A-Za-z]{1,4}){2,}\b/g, (match) => {
+  // Handle truly letter-spaced text: "D I DA C H E" -> "DIDACHE"
+  let result = text.replace(/\b[A-Za-z]{1,4}(?: [A-Za-z]{1,4}){2,}\b/g, (match) => {
     const parts = match.split(' ')
     const singles = parts.filter(p => p.length === 1).length
     const avgLen = parts.reduce((s, p) => s + p.length, 0) / parts.length
-    // Require that most parts are single characters (truly letter-spaced)
     const singleRatio = singles / parts.length
     if (avgLen <= 2.0 && singleRatio >= 0.6) return match.replace(/ /g, '')
     return match
   })
+  // Handle ligature-broken all-caps words: "IN TRODUCTION" → "INTRODUCTION".
+  // Some PDF fonts encode a prefix glyph ("IN", "EX", "CO"…) as one text item;
+  // pdfjs gaps it from the rest of the word creating a false word break.
+  // Only collapse when the first token is a known prefix AND the combined result
+  // is long enough (≥10 chars) to be unambiguously a single word.
+  const LIGATURE_PREFIX = /^(IN|EX|DE|UN|DIS|COM|PRO|RE|CO|PRE|TRANS|INTER|INTRA|SUPER|ANTI)$/
+  result = result.replace(/\b([A-Z]{2,5}) ([A-Z]{4,})\b/g, (match, a: string, b: string) => {
+    if (LIGATURE_PREFIX.test(a) && (a.length + b.length) >= 10) return a + b
+    return match
+  })
+  return result
 }
 
 // Strip page numbers that pdfjs merges onto lines.
@@ -183,16 +190,27 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     }
     if (current.text.trim()) paragraphs.push(current)
 
-    // Drop-cap fix: a single uppercase letter on its own line is flagged as a heading
-    // by the all-caps heuristic. When the very next paragraph is body text that starts
-    // with a lowercase letter, the two belong together (e.g. "O" + "nce upon…" = "Once…").
+    // Drop-cap fix: a single uppercase letter flagged as a heading belongs with
+    // the adjacent body paragraph that starts with a lowercase letter.
+    // pdfjs can emit items in either order depending on the glyph's Y-position,
+    // so we check both: drop cap before its text, and drop cap after its text.
     for (let i = 0; i < paragraphs.length - 1; i++) {
       const p = paragraphs[i]
       const q = paragraphs[i + 1]
+      // Normal order: "O" (heading) then "nce upon…" (body)
       if (p.isHeading && p.text.length === 1 && /^[A-Z]$/.test(p.text) &&
           !q.isHeading && /^[a-z]/.test(q.text)) {
         paragraphs.splice(i, 2, { text: p.text + q.text, isHeading: false })
-        i-- // re-check the merged entry
+        i--
+        continue
+      }
+      // Reverse order: "ne of the more…" (body) then "O" (heading) —
+      // pdfjs places a large drop cap after the lines it sits beside.
+      if (q.isHeading && q.text.length === 1 && /^[A-Z]$/.test(q.text) &&
+          !p.isHeading && /^[a-z]/.test(p.text)) {
+        paragraphs.splice(i, 2, { text: q.text + p.text, isHeading: false })
+        i--
+        continue
       }
     }
 
