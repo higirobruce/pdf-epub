@@ -27,6 +27,7 @@ function cleanStr(str: string): string {
     .replace(/�/g, '')                       // Unicode replacement character
     .replace(/[─-➿]/g, '')               // Box Drawing, Geometric Shapes, Dingbats (render as □)
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '') // stray control chars
+    .replace(/[￾￿]/g, '')               // U+FFFE/U+FFFF Unicode noncharacters
 }
 
 // Collapse letter-spaced text: "D I DA C H E" -> "DIDACHE"
@@ -48,10 +49,20 @@ function collapseLetterSpacing(text: string): string {
   // pdfjs gaps it from the rest of the word creating a false word break.
   // Only collapse when the first token is a known prefix AND the combined result
   // is long enough (≥10 chars) to be unambiguously a single word.
-  const LIGATURE_PREFIX = /^(IN|EX|DE|UN|DIS|COM|PRO|RE|CO|PRE|TRANS|INTER|INTRA|SUPER|ANTI)$/
+  const LIGATURE_PREFIX = /^(IN|EX|DE|UN|DIS|COM|PRO|RE|CO|PRE|CON|AN|TRANS|INTER|INTRA|SUPER|ANTI)$/
+  // 2-part break: "IN TRODUCTION" → "INTRODUCTION"
   result = result.replace(/\b([A-Z]{2,5}) ([A-Z]{4,})\b/g, (match, a: string, b: string) => {
     if (LIGATURE_PREFIX.test(a) && (a.length + b.length) >= 10) return a + b
     return match
+  })
+  // 3-part break: "CON TEN TS" → "CONTENTS", "AN TIQUIT Y" → "ANTIQUITY"
+  result = result.replace(/\b([A-Z]{2,5}) ([A-Z]{2,6}) ([A-Z]{1,4})\b/g, (match, a: string, b: string, c: string) => {
+    if (LIGATURE_PREFIX.test(a) && (a.length + b.length + c.length) >= 8) return a + b + c
+    return match
+  })
+  // Suffix break: "ASCEN T" → "ASCENT" — 4-5 char root + single consonant suffix
+  result = result.replace(/\b([A-Z]{4,5}) ([B-DF-HJ-NP-TV-Z])\b/g, (match, a: string, b: string) => {
+    return a + b  // e.g. ASCEN+T, EFFEC+T, CONCE+T
   })
   return result
 }
@@ -146,13 +157,24 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
 
     if (lines.length === 0) continue
 
-    // Find body font size: the size that accounts for the most text characters
-    const sizeWeight = new Map<number, number>()
+    // Find body font size. Footnote/endnote pages skew a pure character-count
+    // calculation toward the footnote size (e.g. 11pt instead of 14pt), making
+    // all body text falsely look like headings.
+    // Fix: if the second-most-common font size is between 100–150% of the
+    // dominant one, the dominant is probably footnotes (smaller) and the second
+    // is the real body. Ratios above 150% signal a true heading, not footnotes.
+    const sizeCharWeight = new Map<number, number>()
     for (const line of lines) {
       const size = Math.round(line.fontSize)
-      sizeWeight.set(size, (sizeWeight.get(size) ?? 0) + line.text.length)
+      sizeCharWeight.set(size, (sizeCharWeight.get(size) ?? 0) + line.text.length)
     }
-    const bodyFontSize = [...sizeWeight.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 12
+    const sortedSizes = [...sizeCharWeight.entries()].sort((a, b) => b[1] - a[1])
+    const dominantSize = sortedSizes[0]?.[0] ?? 12
+    const secondSize   = sortedSizes[1]?.[0] ?? dominantSize
+    // Promote second size to body when it looks like the real body above footnotes
+    const bodyFontSize = (secondSize > dominantSize && secondSize < dominantSize * 1.5)
+      ? secondSize
+      : dominantSize
     const headingFontThreshold = bodyFontSize * 1.25
 
     function isHeadingLine(line: LineInfo): boolean {
