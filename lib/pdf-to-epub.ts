@@ -27,12 +27,10 @@ function cleanStr(str: string): string {
     .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '') // stray control chars
 }
 
-async function getPdfjs() {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const pdfjs = require('pdfjs-dist') as typeof import('pdfjs-dist')
-  pdfjs.GlobalWorkerOptions.workerSrc = ''
-  return pdfjs
-}
+// Load once per module (cached across warm invocations in serverless)
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const pdfjsLib = require('pdfjs-dist') as typeof import('pdfjs-dist')
+pdfjsLib.GlobalWorkerOptions.workerSrc = ''
 
 interface LineInfo {
   y: number
@@ -41,9 +39,11 @@ interface LineInfo {
 }
 
 async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]; title: string; author: string }> {
-  const pdfjsLib = await getPdfjs()
-
-  const doc = await pdfjsLib.getDocument({ data: new Uint8Array(pdfBuffer) }).promise
+  const doc = await pdfjsLib.getDocument({
+    data: new Uint8Array(pdfBuffer),
+    disableFontFace: true,  // skip font file fetches — speeds up serverless cold start
+    useSystemFonts: false,
+  }).promise
 
   const meta = await doc.getMetadata()
   const info = (meta.info || {}) as Record<string, string>

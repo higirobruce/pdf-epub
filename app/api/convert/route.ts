@@ -5,11 +5,16 @@ import { convertPdfToEpub } from '@/lib/pdf-to-epub'
 export const maxDuration = 60
 
 async function respond(epubBuffer: Buffer, outName: string) {
-  return new Response(epubBuffer.buffer as ArrayBuffer, {
+  // Slice to the exact bytes: Buffer.buffer can be a larger shared pool
+  const body = epubBuffer.buffer.slice(
+    epubBuffer.byteOffset,
+    epubBuffer.byteOffset + epubBuffer.byteLength
+  ) as ArrayBuffer
+  return new Response(body, {
     headers: {
       'Content-Type': 'application/epub+zip',
       'Content-Disposition': `attachment; filename="${outName}"`,
-      'Content-Length': String(epubBuffer.length),
+      'Content-Length': String(epubBuffer.byteLength),
     },
   })
 }

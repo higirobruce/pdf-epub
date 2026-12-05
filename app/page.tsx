@@ -98,6 +98,17 @@ export default function Home() {
     setError('')
 
     const outName = file.name.replace(/\.pdf$/i, '') + '.epub'
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), 100_000)
+
+    async function convertFetch(res: Response) {
+      if (!res.ok) {
+        let msg = 'Conversion failed'
+        try { const d = await res.json(); msg = d.error || msg } catch {}
+        throw new Error(msg)
+      }
+      return res.blob()
+    }
 
     try {
       // ── Large file path: Vercel Blob ──
@@ -112,6 +123,7 @@ export default function Home() {
 
         const res = await fetch('/api/convert', {
           method: 'POST',
+          signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             blobUrl: blob.url,
@@ -121,12 +133,7 @@ export default function Home() {
           }),
         })
 
-        if (!res.ok) {
-          const data = await res.json()
-          throw new Error(data.error || 'Conversion failed')
-        }
-
-        triggerDownload(await res.blob(), outName)
+        triggerDownload(await convertFetch(res), outName)
         setPhase('done')
         return
       }
@@ -148,18 +155,24 @@ export default function Home() {
 
       setPhase('converting')
 
-      const res = await fetch('/api/convert', { method: 'POST', body: form })
+      const res = await fetch('/api/convert', {
+        method: 'POST',
+        signal: controller.signal,
+        body: form,
+      })
 
-      if (!res.ok) {
-        const data = await res.json()
-        throw new Error(data.error || 'Conversion failed')
-      }
-
-      triggerDownload(await res.blob(), outName)
+      triggerDownload(await convertFetch(res), outName)
       setPhase('done')
     } catch (e) {
-      setError((e as Error).message)
+      const msg = (e as Error).message
+      setError(
+        msg.includes('abort') || msg.includes('signal')
+          ? 'Conversion timed out. Try a smaller PDF or check your Vercel plan limits.'
+          : msg
+      )
       setPhase('error')
+    } finally {
+      clearTimeout(timeout)
     }
   }
 
