@@ -6,3 +6,4 @@ out/
 *.epub
 tsconfig.tsbuildinfo
 test-didache.ts
+test-edge.ts

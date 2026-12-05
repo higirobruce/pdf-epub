@@ -84,6 +84,13 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
   let accPageNum = 1
   let accTitle = ''
   let accHtml: string[] = []
+  // Cross-page sentence joining: track the last body paragraph pushed so we can
+  // extend it when the next page continues an incomplete sentence.
+  let accLastBodyText = ''
+  let accLastBodyIdx = -1
+
+  // Terminal punctuation — a paragraph ending with one of these is "complete".
+  const endsTerminally = (s: string) => /[.?!;:…]$/.test(s.trimEnd())
 
   for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
     const page = await doc.getPage(pageNum)
@@ -115,11 +122,10 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
         // Compute all inter-item gaps
         const gaps = items.slice(0, -1).map((it, i) => items[i + 1].x - (it.x + it.width))
 
-        // Word-break threshold: gap larger than the minimum gap plus a fraction of
-        // font size. For normal text minGap≈0 so threshold≈15% of font; for
-        // letter-spaced text minGap>0 so threshold rises to separate word gaps.
-        const minGap = gaps.length ? Math.max(Math.min(...gaps), 0) : 0
-        const wordThreshold = minGap + maxFontSize * 0.15
+        // A gap counts as a word space when it is at least 20% of the font em size.
+        // Using a pure font-size ratio (no minGap offset) avoids spurious spaces in
+        // letter-tracked display headings where tracking gaps can be ~10–15% of em.
+        const wordThreshold = maxFontSize * 0.20
 
         let text = items[0].str
         for (let i = 1; i < items.length; i++) {
@@ -177,6 +183,19 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     }
     if (current.text.trim()) paragraphs.push(current)
 
+    // Drop-cap fix: a single uppercase letter on its own line is flagged as a heading
+    // by the all-caps heuristic. When the very next paragraph is body text that starts
+    // with a lowercase letter, the two belong together (e.g. "O" + "nce upon…" = "Once…").
+    for (let i = 0; i < paragraphs.length - 1; i++) {
+      const p = paragraphs[i]
+      const q = paragraphs[i + 1]
+      if (p.isHeading && p.text.length === 1 && /^[A-Z]$/.test(p.text) &&
+          !q.isHeading && /^[a-z]/.test(q.text)) {
+        paragraphs.splice(i, 2, { text: p.text + q.text, isHeading: false })
+        i-- // re-check the merged entry
+      }
+    }
+
     // Decide whether this page starts a new chapter.
     // It does when: its first paragraph is a heading AND we already have content.
     const pageStartsWithHeading = paragraphs.length > 0 && paragraphs[0].isHeading
@@ -186,11 +205,16 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       accHtml = []
       accTitle = ''
       accPageNum = pageNum
+      accLastBodyText = ''
+      accLastBodyIdx = -1
     } else if (accHtml.length === 0) {
       accPageNum = pageNum // first page of session
     }
 
-    // Append this page's content to the accumulator
+    // Append this page's content to the accumulator.
+    // First body paragraph of a continuation page is joined to the previous
+    // accumulated paragraph when that paragraph ended without terminal punctuation.
+    let isFirstBodyOfPage = !pageStartsWithHeading
     for (const para of paragraphs) {
       const text = para.text.trim()
       if (!text) continue
@@ -198,8 +222,23 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       if (para.isHeading) {
         if (!accTitle) accTitle = text
         accHtml.push(`<h2>${safe}</h2>`)
+        accLastBodyText = ''
+        accLastBodyIdx = -1
+        isFirstBodyOfPage = false
       } else {
-        accHtml.push(`<p>${safe}</p>`)
+        // Cross-page sentence join: stitch continuation to the previous paragraph
+        if (isFirstBodyOfPage && accLastBodyIdx >= 0 && !endsTerminally(accLastBodyText)) {
+          const joined = accLastBodyText.endsWith('-')
+            ? accLastBodyText.slice(0, -1) + text          // de-hyphenate
+            : accLastBodyText.trimEnd() + ' ' + text
+          accHtml[accLastBodyIdx] = `<p>${escapeHtml(joined)}</p>`
+          accLastBodyText = joined
+        } else {
+          accHtml.push(`<p>${safe}</p>`)
+          accLastBodyText = text
+          accLastBodyIdx = accHtml.length - 1
+        }
+        isFirstBodyOfPage = false
       }
     }
   }
