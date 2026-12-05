@@ -1,5 +1,5 @@
 import { createWriteStream } from 'node:fs'
-import { mkdir, readFile, unlink } from 'node:fs/promises'
+import { chmod, mkdir, readFile, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -13,6 +13,20 @@ export { StorageLimitError, StorageReadError } from './errors'
 export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 const UPLOAD_DIR = path.join(os.tmpdir(), 'pdf-epub-uploads')
+
+// os.tmpdir() is per-user on macOS but /tmp on Linux, shared with every other
+// account on the machine. An uploaded book is the user's private document, so
+// neither it nor the directory listing its names is readable by anyone else.
+const DIR_MODE = 0o700
+const FILE_MODE = 0o600
+
+async function ensureUploadDir(): Promise<void> {
+  await mkdir(UPLOAD_DIR, { recursive: true, mode: DIR_MODE })
+  // mkdir leaves an existing directory's mode alone, so a directory from an
+  // earlier run is still open. Best effort: if we do not own it, the 0600 on
+  // the file itself is what actually keeps the contents private.
+  await chmod(UPLOAD_DIR, DIR_MODE).catch(() => {})
+}
 const REF_PATTERN = /^disk:[0-9a-f-]{36}$/
 
 // Every path this module touches is built from a uuid it generated itself.
@@ -32,7 +46,7 @@ export const diskStorage = {
   mode: 'disk' as const,
 
   async write(stream: ReadableStream<Uint8Array>): Promise<string> {
-    await mkdir(UPLOAD_DIR, { recursive: true })
+    await ensureUploadDir()
     const id = randomUUID()
     const file = path.join(UPLOAD_DIR, `${id}.pdf`)
 
@@ -46,7 +60,7 @@ export const diskStorage = {
     })
 
     try {
-      await pipeline(capped, createWriteStream(file))
+      await pipeline(capped, createWriteStream(file, { mode: FILE_MODE }))
     } catch (error) {
       await unlink(file).catch(() => {})
       throw error

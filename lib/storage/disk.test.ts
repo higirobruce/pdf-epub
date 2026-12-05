@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { Readable } from 'node:stream'
-import { readdir } from 'node:fs/promises'
+import { chmod, readdir, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { diskStorage, StorageReadError, StorageLimitError, MAX_UPLOAD_BYTES } from './disk'
@@ -15,9 +15,12 @@ const listUploads = async () => readdir(UPLOAD_DIR).catch(() => [] as string[])
 describe('diskStorage', () => {
   it('round-trips bytes through a returned ref', async () => {
     const ref = await diskStorage.write(streamOf(Buffer.from('%PDF-1.7 hello')))
-    expect(ref).toMatch(/^disk:[0-9a-f-]{36}$/)
-    expect((await diskStorage.read(ref)).toString()).toBe('%PDF-1.7 hello')
-    await diskStorage.remove(ref)
+    try {
+      expect(ref).toMatch(/^disk:[0-9a-f-]{36}$/)
+      expect((await diskStorage.read(ref)).toString()).toBe('%PDF-1.7 hello')
+    } finally {
+      await diskStorage.remove(ref)
+    }
   })
 
   it('remove deletes the file and is safe to call twice', async () => {
@@ -50,6 +53,31 @@ describe('diskStorage', () => {
     const err = await diskStorage.read(ref).catch((e) => e)
     expect(err).toBeInstanceOf(StorageReadError)
     expect(err.message).toMatch(/No stored file/)
+  })
+
+  // os.tmpdir() is already per-user on macOS, but on Linux it is /tmp, shared
+  // with every other account on the box. An uploaded book is the user's private
+  // document either way.
+  it('stores uploads unreadable to other users on the machine', async () => {
+    const ref = await diskStorage.write(streamOf(Buffer.from('%PDF-1.7 private')))
+    try {
+      const file = path.join(UPLOAD_DIR, `${ref.slice('disk:'.length)}.pdf`)
+      const { mode } = await stat(file)
+      expect(mode & 0o077).toBe(0)
+    } finally {
+      await diskStorage.remove(ref)
+    }
+  })
+
+  it('closes an upload directory that an earlier run left world-readable', async () => {
+    await chmod(UPLOAD_DIR, 0o755)
+    const ref = await diskStorage.write(streamOf(Buffer.from('x')))
+    try {
+      const { mode } = await stat(UPLOAD_DIR)
+      expect(mode & 0o077).toBe(0)
+    } finally {
+      await diskStorage.remove(ref)
+    }
   })
 
   // Review Focus 2
