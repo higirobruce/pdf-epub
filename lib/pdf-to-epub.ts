@@ -1,5 +1,4 @@
 import JSZip from 'jszip'
-import sharp from 'sharp'
 
 interface ConvertOptions {
   title?: string
@@ -103,9 +102,12 @@ async function extractCoverImage(pdfBuffer: Buffer): Promise<Buffer | null> {
 
   if (!largest) return null
 
-  // Resize to max 1200×1800 to keep file size reasonable
+  // Resize to max 1200×1800 to keep file size reasonable.
+  // Dynamic require so a missing sharp binary never crashes the module load.
   try {
-    const resized = await sharp(largest)
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const sharpFn = (require('sharp') as { default: (input: Buffer) => import('sharp').Sharp }).default
+    const resized = await sharpFn(largest)
       .resize(1200, 1800, { fit: 'inside', withoutEnlargement: true })
       .jpeg({ quality: 85 })
       .toBuffer()
