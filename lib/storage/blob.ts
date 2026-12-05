@@ -17,16 +17,18 @@ export const blobStorage = {
   },
 
   async read(ref: string): Promise<Buffer> {
-    let response: Response
     try {
-      response = await fetch(ref)
+      const response = await fetch(ref)
+      if (!response.ok) {
+        throw new StorageReadError(`No stored file for ${ref} (HTTP ${response.status})`)
+      }
+      // Inside the try: a body that fails mid-download is as much a read
+      // failure as a refused connection.
+      return Buffer.from(await response.arrayBuffer())
     } catch (error) {
+      if (error instanceof StorageReadError) throw error
       throw new StorageReadError(`Could not reach stored file: ${(error as Error).message}`)
     }
-    if (!response.ok) {
-      throw new StorageReadError(`No stored file for ${ref} (HTTP ${response.status})`)
-    }
-    return Buffer.from(await response.arrayBuffer())
   },
 
   async remove(ref: string): Promise<void> {

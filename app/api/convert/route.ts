@@ -71,7 +71,12 @@ export async function POST(request: Request) {
     if (error instanceof StorageReadError) {
       return NextResponse.json({ error: 'Failed to retrieve uploaded file' }, { status: 500 })
     }
-    throw error
+    // Anything else still reaches the user described, rather than as a
+    // bodiless 500 the client can only render as a bare "Conversion failed".
+    return NextResponse.json(
+      { error: 'Conversion failed: ' + (error as Error).message },
+      { status: 500 }
+    )
   }
 
   try {

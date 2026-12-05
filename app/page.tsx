@@ -2,11 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { upload } from '@vercel/blob/client'
-import type { StorageMode } from '@/lib/storage'
+import {
+  MAX_DIRECT_BYTES,
+  isResolved,
+  needsBackend,
+  noticeFor,
+  usesStoredUpload,
+  type UploadModeState,
+} from '@/lib/upload-mode'
 
 type Phase = 'idle' | 'uploading' | 'converting' | 'done' | 'error'
-
-const MAX_DIRECT_BYTES = 4 * 1024 * 1024 // 4 MB
 
 // Blob mode runs on Vercel, where the function has a duration cap worth
 // respecting. Disk mode runs locally, where the only limit is patience —
@@ -87,14 +92,14 @@ export default function Home() {
   const [progress, setProgress] = useState(0)
   const [error, setError] = useState('')
   const [isDragging, setIsDragging] = useState(false)
-  const [mode, setMode] = useState<StorageMode | null>(null)
+  const [mode, setMode] = useState<UploadModeState>('loading')
   const inputRef = useRef<HTMLInputElement>(null)
 
   // Check once on mount which upload backend this deployment has
   useEffect(() => {
     fetch('/api/upload')
       .then((r) => r.json())
-      .then((d) => setMode(d.mode ?? null))
+      .then((d) => setMode((d.mode as UploadModeState) ?? null))
       .catch(() => setMode(null))
   }, [])
 
@@ -141,7 +146,7 @@ export default function Home() {
 
     try {
       // ── Large file path: store first, then convert from the reference ──
-      if (mode !== null && file.size > MAX_DIRECT_BYTES) {
+      if (usesStoredUpload(mode, file.size)) {
         const storageRef =
           mode === 'blob'
             ? (
@@ -173,7 +178,7 @@ export default function Home() {
       }
 
       // ── Direct upload path (≤ 4 MB, or no stored-upload backend at all) ──
-      if (mode === null && file.size > MAX_DIRECT_BYTES) {
+      if (needsBackend(mode, file.size)) {
         throw new Error(
           `File is ${formatSize(file.size)}. Files over 4 MB require Vercel Blob Storage — ` +
           'add it in your Vercel project under Storage → Blob.'
@@ -222,7 +227,8 @@ export default function Home() {
   }
 
   const busy = phase === 'uploading' || phase === 'converting'
-  const needsBlob = file !== null && mode === null && file.size > MAX_DIRECT_BYTES
+  const notice = noticeFor(mode)
+  const needsBlob = file !== null && needsBackend(mode, file.size)
 
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-100 to-blue-50 flex items-center justify-center px-4 py-12">
@@ -232,12 +238,12 @@ export default function Home() {
           <p className="mt-2 text-slate-500 text-sm">
             Convert PDF files to readable EPUB e-books
           </p>
-          {mode === null && (
+          {notice === 'four-mb-limit' && (
             <p className="mt-2 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">
               Direct upload mode — files up to 4 MB supported
             </p>
           )}
-          {mode === 'disk' && (
+          {notice === 'local-disk' && (
             <p className="mt-2 text-xs text-slate-500 bg-slate-100 border border-slate-200 rounded-lg px-3 py-1.5">
               Local disk storage — no size limit
             </p>
@@ -349,7 +355,7 @@ export default function Home() {
           <div className="flex gap-3">
             <button
               onClick={onConvert}
-              disabled={!file || busy || needsBlob}
+              disabled={!file || busy || needsBlob || !isResolved(mode)}
               className="flex-1 flex items-center justify-center gap-2 rounded-lg
                 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-300 disabled:cursor-not-allowed
                 text-white font-medium text-sm py-2.5 transition-colors duration-150"
