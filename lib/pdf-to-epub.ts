@@ -84,6 +84,7 @@ interface LineInfo {
   y: number
   text: string
   fontSize: number // max font size seen on this line (from transform[3])
+  x: number       // leftmost X on this line
 }
 
 async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]; title: string; author: string }> {
@@ -107,6 +108,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
   // extend it when the next page continues an incomplete sentence.
   let accLastBodyText = ''
   let accLastBodyIdx = -1
+  let accLastWasBlockQuote = false
 
   // Terminal punctuation — a paragraph ending with one of these is "complete".
   const endsTerminally = (s: string) => /[.?!;:…]$/.test(s.trimEnd())
@@ -151,7 +153,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
           text += gaps[i - 1] > wordThreshold ? ' ' + items[i].str : items[i].str
         }
 
-        return { y, text: collapseLetterSpacing(stripPageNumber(text.trim())), fontSize: maxFontSize }
+        return { y, text: collapseLetterSpacing(stripPageNumber(text.trim())), fontSize: maxFontSize, x: items[0].x }
       })
       .filter((l) => l.text.length > 0)
 
@@ -193,8 +195,8 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     const paraBreakThreshold = p25 * 1.5
 
     // Merge lines into logical paragraphs; headings always break
-    const paragraphs: { text: string; isHeading: boolean }[] = []
-    let current = { text: lines[0].text, isHeading: isHeadingLine(lines[0]) }
+    const paragraphs: { text: string; isHeading: boolean; minX: number }[] = []
+    let current = { text: lines[0].text, isHeading: isHeadingLine(lines[0]), minX: lines[0].x }
 
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i]
@@ -203,12 +205,14 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
 
       if (lineIsHeading || current.isHeading || gap > paraBreakThreshold) {
         if (current.text.trim()) paragraphs.push(current)
-        current = { text: line.text, isHeading: lineIsHeading }
+        current = { text: line.text, isHeading: lineIsHeading, minX: line.x }
       } else if (current.text.endsWith('-')) {
         // De-hyphenate split words
         current.text = current.text.slice(0, -1) + line.text
+        current.minX = Math.min(current.minX, line.x)
       } else {
         current.text += ' ' + line.text
+        current.minX = Math.min(current.minX, line.x)
       }
     }
     if (current.text.trim()) paragraphs.push(current)
@@ -223,7 +227,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       // Normal order: "O" (heading) then "nce upon…" (body)
       if (p.isHeading && p.text.length === 1 && /^[A-Z]$/.test(p.text) &&
           !q.isHeading && /^[a-z]/.test(q.text)) {
-        paragraphs.splice(i, 2, { text: p.text + q.text, isHeading: false })
+        paragraphs.splice(i, 2, { text: p.text + q.text, isHeading: false, minX: Math.min(p.minX, q.minX) })
         i--
         continue
       }
@@ -231,11 +235,22 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       // pdfjs places a large drop cap after the lines it sits beside.
       if (q.isHeading && q.text.length === 1 && /^[A-Z]$/.test(q.text) &&
           !p.isHeading && /^[a-z]/.test(p.text)) {
-        paragraphs.splice(i, 2, { text: q.text + p.text, isHeading: false })
+        paragraphs.splice(i, 2, { text: q.text + p.text, isHeading: false, minX: Math.min(p.minX, q.minX) })
         i--
         continue
       }
     }
+
+    // Block quote detection: paragraphs indented more than 1 font-size beyond
+    // the page's body left margin. The body left margin = minimum minX across
+    // non-heading body paragraphs, computed AFTER the drop-cap fix so the
+    // merged paragraph (drop cap letter + continuation text) contributes its
+    // true left margin value instead of the continuation-text-only indent.
+    const bodyParaMinXValues = paragraphs
+      .filter(p => !p.isHeading && p.text.length >= 10)
+      .map(p => p.minX)
+    const bodyLeftX = bodyParaMinXValues.length > 0 ? Math.min(...bodyParaMinXValues) : 0
+    const blockQuoteXThreshold = bodyLeftX + bodyFontSize * 1.0
 
     // Decide whether this page starts a new chapter.
     // It does when: its first paragraph is a heading AND we already have content.
@@ -248,6 +263,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       accPageNum = pageNum
       accLastBodyText = ''
       accLastBodyIdx = -1
+      accLastWasBlockQuote = false
     } else if (accHtml.length === 0) {
       accPageNum = pageNum // first page of session
     }
@@ -260,6 +276,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
       const text = para.text.trim()
       if (!text) continue
       const safe = escapeHtml(text)
+      const isBlockQuote = !para.isHeading && para.minX > blockQuoteXThreshold
       if (para.isHeading) {
         // Attribution headings (reviewer/epigraph attributions) start with "—".
         // Render as a styled attribution paragraph rather than a chapter heading.
@@ -272,10 +289,18 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
         }
         accLastBodyText = ''
         accLastBodyIdx = -1
+        accLastWasBlockQuote = false
+        isFirstBodyOfPage = false
+      } else if (isBlockQuote) {
+        accHtml.push(`<blockquote><p>${safe}</p></blockquote>`)
+        accLastBodyText = text
+        accLastBodyIdx = accHtml.length - 1
+        accLastWasBlockQuote = true
         isFirstBodyOfPage = false
       } else {
-        // Cross-page sentence join: stitch continuation to the previous paragraph
-        if (isFirstBodyOfPage && accLastBodyIdx >= 0 && !endsTerminally(accLastBodyText)) {
+        // Cross-page sentence join: stitch continuation to the previous paragraph.
+        // Skip when previous or current is a block quote to avoid mixing contexts.
+        if (isFirstBodyOfPage && accLastBodyIdx >= 0 && !endsTerminally(accLastBodyText) && !accLastWasBlockQuote) {
           const joined = accLastBodyText.endsWith('-')
             ? accLastBodyText.slice(0, -1) + text          // de-hyphenate
             : accLastBodyText.trimEnd() + ' ' + text
@@ -286,6 +311,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
           accLastBodyText = text
           accLastBodyIdx = accHtml.length - 1
         }
+        accLastWasBlockQuote = false
         isFirstBodyOfPage = false
       }
     }
@@ -382,6 +408,8 @@ function buildChapterXhtml(pageNum: number, html: string): string {
     h2 { font-size: 1.2em; font-weight: bold; margin: 1.5em 0 0.5em; }
     p { margin: 0.4em 0; }
     p.attribution { text-align: center; font-size: 0.9em; font-variant: small-caps; margin: 1.2em auto 0.3em; }
+    blockquote { margin: 0.8em 2.5em; padding: 0; }
+    blockquote p { margin: 0.3em 0; }
   </style>
 </head>
 <body>
