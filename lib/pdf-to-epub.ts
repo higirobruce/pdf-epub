@@ -1,4 +1,5 @@
 import JSZip from 'jszip'
+import { collapseTrackedItem } from './letter-tracking'
 
 interface ConvertOptions {
   title?: string
@@ -166,7 +167,7 @@ async function extractChapters(pdfBuffer: Buffer): Promise<{ chapters: Chapter[]
     const lineMap = new Map<number, RawItem[]>()
     for (const item of content.items) {
       if (!('str' in item)) continue
-      const s = cleanStr(item.str)
+      const s = collapseTrackedItem(cleanStr(item.str))
       if (!s) continue
       const y = Math.round(item.transform[5])
       const x = item.transform[4]
