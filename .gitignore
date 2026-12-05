@@ -5,3 +5,4 @@ node_modules/
 out/
 *.epub
 tsconfig.tsbuildinfo
+test-didache.ts
