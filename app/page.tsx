@@ -2,10 +2,38 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { upload } from '@vercel/blob/client'
+import type { StorageMode } from '@/lib/storage'
 
 type Phase = 'idle' | 'uploading' | 'converting' | 'done' | 'error'
 
 const MAX_DIRECT_BYTES = 4 * 1024 * 1024 // 4 MB
+
+// Blob mode runs on Vercel, where the function has a duration cap worth
+// respecting. Disk mode runs locally, where the only limit is patience —
+// but the abort still exists, because Reset is disabled while busy and a
+// conversion with no ceiling would strand the UI until a page reload.
+const BLOB_TIMEOUT_MS = 100_000
+const DISK_TIMEOUT_MS = 600_000
+
+// fetch() reports no upload progress, so the disk path uses XHR to keep the
+// progress bar behaving the same as the Vercel Blob path.
+function uploadToDisk(file: File, onProgress: (pct: number) => void): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `/api/upload?fileName=${encodeURIComponent(file.name)}`)
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100))
+    }
+    xhr.onload = () => {
+      let payload: { ref?: string; error?: string } = {}
+      try { payload = JSON.parse(xhr.responseText) } catch {}
+      if (xhr.status >= 200 && xhr.status < 300 && payload.ref) resolve(payload.ref)
+      else reject(new Error(payload.error || 'Upload failed'))
+    }
+    xhr.onerror = () => reject(new Error('Upload failed'))
+    xhr.send(file)
+  })
+}
 
 function FileIcon() {
   return (
@@ -59,15 +87,15 @@ export default function Home() {
   const [progress, setProgress] = useState(0)
   const [error, setError] = useState('')
   const [isDragging, setIsDragging] = useState(false)
-  const [blobConfigured, setBlobConfigured] = useState<boolean | null>(null)
+  const [mode, setMode] = useState<StorageMode | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
 
-  // Check once on mount whether Blob Storage is available
+  // Check once on mount which upload backend this deployment has
   useEffect(() => {
     fetch('/api/upload')
       .then((r) => r.json())
-      .then((d) => setBlobConfigured(d.configured === true))
-      .catch(() => setBlobConfigured(false))
+      .then((d) => setMode(d.mode ?? null))
+      .catch(() => setMode(null))
   }, [])
 
   const selectFile = useCallback((f: File) => {
@@ -99,7 +127,8 @@ export default function Home() {
 
     const outName = file.name.replace(/\.pdf$/i, '') + '.epub'
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 100_000)
+    const timeoutMs = mode === 'disk' ? DISK_TIMEOUT_MS : BLOB_TIMEOUT_MS
+    const timeout = setTimeout(() => controller.abort(), timeoutMs)
 
     async function convertFetch(res: Response) {
       if (!res.ok) {
@@ -111,13 +140,18 @@ export default function Home() {
     }
 
     try {
-      // ── Large file path: Vercel Blob ──
-      if (blobConfigured && file.size > MAX_DIRECT_BYTES) {
-        const blob = await upload(file.name, file, {
-          access: 'public',
-          handleUploadUrl: '/api/upload',
-          onUploadProgress: ({ percentage }) => setProgress(Math.round(percentage)),
-        })
+      // ── Large file path: store first, then convert from the reference ──
+      if (mode !== null && file.size > MAX_DIRECT_BYTES) {
+        const storageRef =
+          mode === 'blob'
+            ? (
+                await upload(file.name, file, {
+                  access: 'public',
+                  handleUploadUrl: '/api/upload',
+                  onUploadProgress: ({ percentage }) => setProgress(Math.round(percentage)),
+                })
+              ).url
+            : await uploadToDisk(file, setProgress)
 
         setPhase('converting')
 
@@ -126,7 +160,7 @@ export default function Home() {
           signal: controller.signal,
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            blobUrl: blob.url,
+            storageRef,
             fileName: file.name,
             title: title.trim() || undefined,
             author: author.trim() || undefined,
@@ -138,8 +172,8 @@ export default function Home() {
         return
       }
 
-      // ── Direct upload path (≤ 4 MB or Blob not configured) ──
-      if (!blobConfigured && file.size > MAX_DIRECT_BYTES) {
+      // ── Direct upload path (≤ 4 MB, or no stored-upload backend at all) ──
+      if (mode === null && file.size > MAX_DIRECT_BYTES) {
         throw new Error(
           `File is ${formatSize(file.size)}. Files over 4 MB require Vercel Blob Storage — ` +
           'add it in your Vercel project under Storage → Blob.'
@@ -167,7 +201,9 @@ export default function Home() {
       const msg = (e as Error).message
       setError(
         msg.includes('abort') || msg.includes('signal')
-          ? 'Conversion timed out. Try a smaller PDF or check your Vercel plan limits.'
+          ? mode === 'disk'
+            ? 'Conversion took longer than 10 minutes and was stopped. Try a smaller PDF.'
+            : 'Conversion timed out. Try a smaller PDF or check your Vercel plan limits.'
           : msg
       )
       setPhase('error')
@@ -186,7 +222,7 @@ export default function Home() {
   }
 
   const busy = phase === 'uploading' || phase === 'converting'
-  const needsBlob = file !== null && !blobConfigured && file.size > MAX_DIRECT_BYTES
+  const needsBlob = file !== null && mode === null && file.size > MAX_DIRECT_BYTES
 
   return (
     <main className="min-h-screen bg-gradient-to-br from-slate-100 to-blue-50 flex items-center justify-center px-4 py-12">
@@ -196,9 +232,14 @@ export default function Home() {
           <p className="mt-2 text-slate-500 text-sm">
             Convert PDF files to readable EPUB e-books
           </p>
-          {blobConfigured === false && (
+          {mode === null && (
             <p className="mt-2 text-xs text-amber-600 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5">
               Direct upload mode — files up to 4 MB supported
+            </p>
+          )}
+          {mode === 'disk' && (
+            <p className="mt-2 text-xs text-slate-500 bg-slate-100 border border-slate-200 rounded-lg px-3 py-1.5">
+              Local disk storage — no size limit
             </p>
           )}
         </div>
